@@ -1,0 +1,55 @@
+# Secrets & local env
+.env
+**/.env
+*.pem
+*.key
+
+# Windows ADS junk
+*:Zone.Identifier
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Large local artefacts (download + train locally)
+mini-demo/data/mvtec/
+mini-demo/data/visa/
+mini-demo/data/visa_raw/
+mini-demo/data/mpdd/
+mini-demo/data/mpdd_raw/
+mini-demo/data/archives/
+mini-demo/data/*.pdf
+mini-demo/models/checkpoints/
+mini-demo/models/checkpoints_archive/
+mini-demo/models/rag_index/
+mini-demo/models/hf_cache/
+mini-demo/examples/gallery/
+mini-demo/outputs/
+mini-demo/.cache/
+*.log
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.npy
+*.npz
+*.tar
+*.tar.xz
+*.zip
+!mini-demo/models/.gitkeep
