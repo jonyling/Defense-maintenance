@@ -128,6 +128,37 @@ _FALLBACK = _entry(
 )
 
 
+def _templates_for(category: str) -> dict[bool, DefectDescription]:
+    """Built-in screening wording; operator profile may override the part name only."""
+    from src.pipeline.collect import stored_part_profile  # local: avoids import cycle
+
+    if category in _TEMPLATES:
+        default = _TEMPLATES[category][True]
+        part = default.part
+        defect, location, action = (
+            default.defect_type,
+            default.location,
+            default.recommended_action_hint,
+        )
+    else:
+        generic = _FALLBACK[True]
+        part = category.replace("_", " ")
+        defect, location, action = (
+            generic.defect_type,
+            generic.location,
+            generic.recommended_action_hint,
+        )
+
+    stored_part = stored_part_profile(category).get("part")
+    if stored_part:
+        part = stored_part
+    return _entry(part, defect, location, action)
+
+
+def effective_part_label(category: str) -> str:
+    return _templates_for(category)[False].part
+
+
 class DefectDescriber:
     """Fast local description. Grok supplies the deep diagnosis separately."""
 
@@ -181,7 +212,7 @@ class DefectDescriber:
                 ) + ")"
             return DefectDescription(**{**_OUT_OF_SCOPE.to_dict(), "evidence": evidence})
 
-        base = _TEMPLATES.get(category, _FALLBACK)[is_anomaly]
+        base = _templates_for(category)[is_anomaly]
         if not self.use_vlm or self.model is None:
             out = DefectDescription(**base.to_dict())
             out.evidence = f"{out.evidence} (score={anomaly_score:.4f})"

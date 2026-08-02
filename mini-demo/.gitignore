@@ -21,12 +21,17 @@ data/visa_raw/
 data/mpdd/
 data/mpdd_raw/
 data/archives/
+# Operator-collected inspection imagery + its provenance manifest.
+# Real study data may be classified — it must never reach a remote.
+data/collected/
+data/oos/
 data/*.pdf
 models/checkpoints/
 models/checkpoints_archive/
 models/rag_index/
 models/hf_cache/
 outputs/
+logs/
 .cache/
 *.log
 .DS_Store

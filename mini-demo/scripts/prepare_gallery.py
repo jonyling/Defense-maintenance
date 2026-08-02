@@ -20,8 +20,13 @@ def main():
     EXAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     n = 0
     for cat in available_categories():
-        good = list_images(cat, "test", "good")[:1]
+        # A freshly collected category may have no test split yet; fall back to a
+        # defect-free training image so it still shows up in the gallery.
+        good = list_images(cat, "test", "good")[:1] or list_images(cat, "train", "good")[:1]
         bad = [p for p in list_images(cat, "test", "*") if p.parent.name != "good"][:2]
+        if not good and not bad:
+            print(f"[skip] {cat} (no images)")
+            continue
         for p in good + bad:
             label = "good" if p.parent.name == "good" else p.parent.name
             dest = EXAMPLES_DIR / f"{cat}__{label}__{p.name}"

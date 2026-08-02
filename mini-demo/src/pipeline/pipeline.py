@@ -9,7 +9,7 @@ from typing import Optional
 from PIL import Image
 
 from src.config import (
-    CATEGORIES,
+    CALIBRATION_MAX_IMAGES,
     CHECKPOINTS_DIR,
     DEVICE,
     MODEL_PROVENANCE,
@@ -18,12 +18,25 @@ from src.config import (
     ROUTE_MIN_MARGIN,
 )
 from src.analysis.grok import GrokAnalyst, GrokDiagnosis
+from src.pipeline.data import all_categories, load_image, split_train_calibration
 from src.pipeline.describe import DefectDescriber, DefectDescription
 from src.pipeline.detector import DetectionResult, PatchCoreDetector
 from src.pipeline.features import DinoFeatureExtractor
+from src.pipeline.threshold import reset_category, tune_category, tuning_readiness
 from src.rag.retriever import ManualHit, ManualRAG, category_family
 
 AUTO = "auto"
+
+
+def discover_checkpoints() -> list[str]:
+    """Categories with a saved bank (includes operator-added parts)."""
+    if not CHECKPOINTS_DIR.is_dir():
+        return []
+    found = {
+        p.name for p in CHECKPOINTS_DIR.iterdir() if (p / "memory_bank.npy").exists()
+    }
+    ordered = [c for c in all_categories() if c in found]
+    return ordered + sorted(found - set(ordered))
 
 
 @dataclass
@@ -64,7 +77,7 @@ class InspectionPipeline:
         device: str = DEVICE,
     ):
         self.device = device
-        self.categories = categories or CATEGORIES
+        self.categories = categories or discover_checkpoints()
         self.extractor = DinoFeatureExtractor(device=device)
         self.detectors: dict[str, PatchCoreDetector] = {}
         for cat in self.categories:
@@ -82,6 +95,55 @@ class InspectionPipeline:
 
     def available_categories(self) -> list[str]:
         return sorted(self.detectors.keys())
+
+    def train_category(
+        self,
+        category: str,
+        max_train: int = 80,
+        max_calib: int = CALIBRATION_MAX_IMAGES,
+    ) -> dict:
+        """Build or rebuild one category's bank in-process, then swap it in live."""
+        bank_paths, calib_paths = split_train_calibration(category, max_train, max_calib)
+        if not bank_paths:
+            raise ValueError(f"No defect-free training images for '{category}'.")
+
+        det = PatchCoreDetector(category, extractor=self.extractor, device=self.device)
+        det.fit(
+            [load_image(p) for p in bank_paths],
+            calibration_images=[load_image(p) for p in calib_paths],
+            show_progress=False,
+        )
+        det.save()
+        self.detectors[category] = det
+        if category not in self.categories:
+            self.categories.append(category)
+        return {
+            "category": category,
+            "n_bank": len(bank_paths),
+            "n_calibration": len(calib_paths),
+            "threshold": det.threshold,
+            "bank_vectors": int(det.memory_bank.shape[0]),
+            "calibration": det.calibration,
+        }
+
+    def tune_threshold(self, category: str, max_per_class: int = 40) -> dict:
+        """Set the live decision threshold from confirmed defects for one category."""
+        if category not in self.detectors:
+            raise ValueError(
+                f"No trained bank for '{category}'. Train the category first."
+            )
+        return tune_category(category, self.detectors[category], max_per_class=max_per_class)
+
+    def reset_threshold(self, category: str) -> dict:
+        """Restore the percentile threshold from calibration."""
+        if category not in self.detectors:
+            raise ValueError(f"No trained bank for '{category}'.")
+        return reset_category(self.detectors[category])
+
+    def threshold_readiness(self, category: str) -> tuple[bool, str]:
+        if category not in self.detectors:
+            return False, f"No trained bank for '{category}' yet — train first."
+        return tuning_readiness(category, self.detectors[category])
 
     def deep_analysis(
         self,
@@ -225,6 +287,7 @@ class InspectionPipeline:
                 "category": category,
                 "routing": "auto" if route_scores is not None else "manual",
                 "route_scores": route_scores,
+                "threshold_basis": self.detectors[category].calibration,
             },
             total_latency_ms=total_ms,
             out_of_scope=out_of_scope,

@@ -13,6 +13,7 @@ from PIL import Image
 from src.config import (
     CATEGORIES,
     CATEGORY_SOURCE,
+    COLLECTED_DIR,
     DATA_DIR,
     MPDD_CATEGORIES,
     MPDD_DIR,
@@ -34,12 +35,20 @@ VISA_MAX_ANOMALY = 100
 
 
 def category_root(category: str) -> Path:
-    source = CATEGORY_SOURCE.get(category, "mvtec")
+    """
+    Where a category's MVTec-style train/test tree lives.
+
+    Anything not in the public proxy taxonomy is an operator-collected category,
+    which is how a new part gets added during a study.
+    """
+    source = CATEGORY_SOURCE.get(category)
     if source == "visa":
         return VISA_DIR / category
     if source == "mpdd":
         return MPDD_DIR / category
-    return MVTEC_DIR / category
+    if source == "mvtec":
+        return MVTEC_DIR / category
+    return COLLECTED_DIR / category
 
 
 def _has_train_good(root: Path) -> bool:
@@ -335,11 +344,20 @@ def download_all(categories: Iterable[str] | None = None, force: bool = False) -
 
 
 def list_images(category: str, split: str = "train", defect: str = "good") -> list[Path]:
+    """
+    Images for one split, or an empty list if that split does not exist.
+
+    Absence is normal, not an error: an operator-collected category starts with only
+    train/good and grows a test split as defects are confirmed. Callers that need
+    images present must check — see categories_with_data().
+    """
     root = category_root(category) / split
-    if not root.exists():
-        raise FileNotFoundError(f"Missing {root}. Run scripts/download_data.py first.")
+    if not root.is_dir():
+        return []
 
     def _glob(folder: Path) -> list[Path]:
+        if not folder.is_dir():
+            return []
         return sorted(
             p
             for p in folder.iterdir()
@@ -372,14 +390,65 @@ def category_defect_types(category: str) -> list[str]:
     return sorted(d.name for d in test_root.iterdir() if d.is_dir() and d.name != "good")
 
 
+def all_categories() -> list[str]:
+    """Public proxy taxonomy plus every operator-collected category, in that order."""
+    from src.pipeline.collect import collected_categories
+
+    extra = [c for c in collected_categories() if c not in CATEGORIES]
+    return list(CATEGORIES) + extra
+
+
+def train_normal_paths(category: str) -> tuple[list[Path], list[Path]]:
+    """Defect-free training images as (public, collected-pool)."""
+    from src.pipeline.collect import collected_normal_split
+
+    public = list_images(category, "train", "good") if category in CATEGORY_SOURCE else []
+    pool, _held = collected_normal_split(category)
+    return public, pool
+
+
+def test_normal_paths(category: str) -> list[Path]:
+    """Held-out collected goods first, then public test normals."""
+    from src.pipeline.collect import collected_normal_split
+
+    _pool, held = collected_normal_split(category)
+    return held + list_images(category, "test", "good")
+
+
+def test_defect_paths(category: str) -> list[Path]:
+    """Collected defects first, then public test defects."""
+    from src.pipeline.collect import LABEL_DEFECT, list_collected
+
+    public = [p for p in list_images(category, "test", "*") if p.parent.name != "good"]
+    return list_collected(category, LABEL_DEFECT) + public
+
+
+def split_train_calibration(
+    category: str, max_train: int, max_calib: int
+) -> tuple[list[Path], list[Path]]:
+    """Split defect-free images into non-overlapping bank and calibration sets."""
+    public, collected = train_normal_paths(category)
+    ordered = collected + public
+    bank = ordered[:max_train] if max_train else ordered
+    calib = ordered[len(bank) : len(bank) + max_calib] if max_calib else []
+    return bank, calib
+
+
+def categories_with_data(categories: Iterable[str] | None = None) -> list[str]:
+    """Categories with defect-free training images (even before a bank exists)."""
+    return [
+        c
+        for c in (categories or all_categories())
+        if any(len(part) for part in train_normal_paths(c))
+    ]
+
+
 def available_categories() -> list[str]:
     """Categories with both training images and a PatchCore memory bank."""
     from src.config import CHECKPOINTS_DIR
 
     return [
         c
-        for c in CATEGORIES
-        if (category_root(c) / "train" / "good").exists()
-        and any((category_root(c) / "train" / "good").iterdir())
-        and (CHECKPOINTS_DIR / c / "memory_bank.npy").exists()
+        for c in categories_with_data()
+        if (CHECKPOINTS_DIR / c / "memory_bank.npy").exists()
     ]

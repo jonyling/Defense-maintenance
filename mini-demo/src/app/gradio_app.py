@@ -13,9 +13,29 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.config import EXAMPLES_DIR, GROK_ENABLED, MODEL_PROVENANCE, PIPELINE_VERSION, XAI_MODEL
-from src.pipeline.data import available_categories
+from src.config import (
+    COLLECTED_MIN_TRAIN_IMAGES,
+    EXAMPLES_DIR,
+    GROK_ENABLED,
+    MANUAL_FAMILIES,
+    MODEL_PROVENANCE,
+    PIPELINE_VERSION,
+    XAI_MODEL,
+)
+from src.pipeline.collect import (
+    LABEL_DEFECT,
+    LABEL_GOOD,
+    CollectError,
+    add_image,
+    counts,
+    normalise_category,
+    readiness,
+    save_part_profile,
+)
+from src.pipeline.data import available_categories, train_normal_paths
+from src.pipeline.describe import effective_part_label
 from src.pipeline.pipeline import AUTO, InspectionPipeline
+from src.rag.retriever import category_family
 
 _PIPE: InspectionPipeline | None = None
 _LATEST_SESSION: str | None = None
@@ -76,6 +96,16 @@ def _fmt_routes(scores: dict | None, n: int = 5) -> str:
     return ", ".join(f"{k}={v:.3f}" for k, v in sorted(scores.items(), key=lambda kv: -kv[1])[:n])
 
 
+def _fmt_threshold_basis(p: dict) -> str:
+    cal = p.get("threshold_basis") or {}
+    if not cal:
+        return "—"
+    source = cal.get("source", "?")
+    if "tuned" in str(source).lower() or cal.get("objective") == "max_f1":
+        return f"tuned on collected labels · `{source}`"
+    return f"percentile of held-out normals · `{source}`"
+
+
 def _fmt_audit(result) -> str:
     d, p = result.detection, result.provenance
     decision = (
@@ -90,6 +120,7 @@ def _fmt_audit(result) -> str:
         f"| Category | `{result.routed_category or 'out_of_scope'}` |\n"
         f"| Part match | `{_fmt_routes(result.route_scores)}` |\n"
         f"| Score / thr | `{d.anomaly_score:.4f}` / `{d.threshold:.4f}` |\n"
+        f"| Threshold basis | {_fmt_threshold_basis(p)} |\n"
         f"| Decision | `{decision}` |\n"
         f"| Latency | detect `{d.latency_ms:.0f}` ms · total `{result.total_latency_ms:.0f}` ms |\n"
         f"| Backbone | `{p.get('backbone')}` |\n"
@@ -310,6 +341,231 @@ def run_deep_analysis(state):
     yield (_fmt_grok(diag), hint, *_idle_buttons())
 
 
+def _collect_status(category: str) -> str:
+    try:
+        cat = normalise_category(category)
+    except CollectError as exc:
+        return f"_{exc}_"
+    public, _ = train_normal_paths(cat)
+    have = counts(cat)
+    trained = cat in get_pipeline().detectors
+    _, train_msg = readiness(cat, public_normals=len(public))
+    lines = [
+        f"**`{cat}`** — {have[LABEL_GOOD]} good, {have[LABEL_DEFECT]} defect"
+        + (f", {len(public)} proxy normals" if public else ""),
+        f"Bank: **{'trained' if trained else 'not trained'}**. {train_msg}",
+    ]
+    if trained:
+        pipe = get_pipeline()
+        _, thr_msg = pipe.threshold_readiness(cat)
+        thr = pipe.detectors[cat].threshold
+        lines.append(f"Threshold **{thr:.4f}**. {thr_msg}")
+    return "\n\n".join(lines)
+
+
+def _study_buttons(
+    category: str,
+    *,
+    train_value="Train / retrain",
+    tune_value="Update decision threshold",
+):
+    train_ok = tune_ok = reset_ok = False
+    try:
+        cat = normalise_category(category)
+        public, _ = train_normal_paths(cat)
+        train_ok, _ = readiness(cat, public_normals=len(public))
+        pipe = get_pipeline()
+        reset_ok = cat in pipe.detectors
+        if reset_ok:
+            tune_ok, _ = pipe.threshold_readiness(cat)
+    except CollectError:
+        pass
+    return (
+        gr.update(interactive=train_ok, value=train_value),
+        gr.update(interactive=tune_ok, value=tune_value),
+        gr.update(interactive=reset_ok),
+    )
+
+
+def _sync_category(category: str):
+    try:
+        cat = normalise_category(category)
+    except CollectError:
+        train_u, tune_u, reset_u = _study_buttons(category)
+        return _collect_status(category), gr.update(), gr.update(), train_u, tune_u, reset_u
+    train_u, tune_u, reset_u = _study_buttons(cat)
+    return (
+        _collect_status(cat),
+        gr.update(value=effective_part_label(cat)),
+        gr.update(value=category_family(cat)),
+        train_u,
+        tune_u,
+        reset_u,
+    )
+
+
+def _verdict_of(state) -> dict:
+    if not state or "result" not in state:
+        return {}
+    r = state["result"]
+    return {
+        "routed_category": r.routed_category,
+        "anomaly_score": r.detection.anomaly_score,
+        "threshold": r.detection.threshold,
+        "is_anomaly": r.detection.is_anomaly,
+        "out_of_scope": r.out_of_scope,
+    }
+
+
+def _add_to_dataset(image, category: str, state, label: str, part: str, family: str):
+    pil = _as_pil(image)
+    if pil is None:
+        raise gr.Error("Load an image first.")
+    try:
+        cat = normalise_category(category)
+        save_part_profile(cat, part=part, family=family)
+        result = add_image(pil, cat, label, detector_verdict=_verdict_of(state))
+    except CollectError as exc:
+        raise gr.Error(str(exc)) from exc
+    status = f"{result.message()}\n\n---\n\n{_collect_status(result.category)}"
+    return (status, *_study_buttons(result.category))
+
+
+def add_good(image, category, state, part, family):
+    return _add_to_dataset(image, category, state, LABEL_GOOD, part, family)
+
+
+def add_defect(image, category, state, part, family):
+    return _add_to_dataset(image, category, state, LABEL_DEFECT, part, family)
+
+
+def retrain_category(category: str):
+    try:
+        cat = normalise_category(category)
+    except CollectError as exc:
+        raise gr.Error(str(exc)) from exc
+
+    public, _ = train_normal_paths(cat)
+    ready, message = readiness(cat, public_normals=len(public))
+    if not ready:
+        raise gr.Error(message)
+
+    yield (
+        f"### Training `{cat}`…\nPlease wait.",
+        gr.update(interactive=False, value="Training…"),
+        gr.update(),
+        gr.update(interactive=False),
+        gr.update(interactive=False),
+    )
+
+    pipe = get_pipeline()
+    try:
+        info = pipe.train_category(cat)
+    except Exception as exc:  # noqa: BLE001
+        train_u, tune_u, reset_u = _study_buttons(cat)
+        yield (
+            f"### Training failed\n`{type(exc).__name__}: {exc}`\n\n"
+            f"---\n\n{_collect_status(cat)}",
+            train_u,
+            gr.update(),
+            tune_u,
+            reset_u,
+        )
+        return
+
+    cats = pipe.available_categories()
+    train_u, tune_u, reset_u = _study_buttons(cat)
+    yield (
+        f"### Trained `{cat}`\n"
+        f"{info['n_bank']} images → {info['bank_vectors']} vectors. "
+        f"Threshold **{info['threshold']:.4f}**.\n\n"
+        f"---\n\n{_collect_status(cat)}",
+        train_u,
+        gr.update(choices=[AUTO, *cats]),
+        tune_u,
+        reset_u,
+    )
+
+
+def update_threshold(category: str):
+    try:
+        cat = normalise_category(category)
+    except CollectError as exc:
+        raise gr.Error(str(exc)) from exc
+
+    pipe = get_pipeline()
+    ready, message = pipe.threshold_readiness(cat)
+    if not ready:
+        raise gr.Error(message)
+
+    yield (
+        f"### Updating decision for `{cat}`…",
+        gr.update(interactive=False, value="Updating…"),
+        gr.update(interactive=False),
+        gr.update(interactive=False),
+    )
+
+    try:
+        info = pipe.tune_threshold(cat)
+    except Exception as exc:  # noqa: BLE001
+        train_u, tune_u, reset_u = _study_buttons(cat)
+        yield (
+            f"### Update failed\n`{type(exc).__name__}: {exc}`\n\n"
+            f"---\n\n{_collect_status(cat)}",
+            tune_u,
+            train_u,
+            reset_u,
+        )
+        return
+
+    if info.get("tuned"):
+        body = (
+            f"### Decision updated for `{cat}`\n"
+            f"Threshold **{info['previous_threshold']:.4f} → {info['threshold']:.4f}** "
+            f"(collected labels)."
+        )
+    else:
+        body = (
+            f"### Kept existing threshold for `{cat}`\n"
+            f"{info.get('reason', '')}\n\n"
+            f"Threshold remains **{info['threshold']:.4f}**."
+        )
+    train_u, tune_u, reset_u = _study_buttons(cat)
+    yield (
+        f"{body}\n\n---\n\n{_collect_status(cat)}",
+        tune_u,
+        train_u,
+        reset_u,
+    )
+
+
+def reset_threshold(category: str):
+    try:
+        cat = normalise_category(category)
+    except CollectError as exc:
+        raise gr.Error(str(exc)) from exc
+
+    pipe = get_pipeline()
+    if cat not in pipe.detectors:
+        raise gr.Error(f"No trained bank for '{cat}' yet — train first.")
+    try:
+        info = pipe.reset_threshold(cat)
+    except Exception as exc:  # noqa: BLE001
+        raise gr.Error(f"{type(exc).__name__}: {exc}") from exc
+
+    if info.get("reset"):
+        msg = f"### Reset `{cat}`\nThreshold **{info['threshold']:.4f}** (percentile)."
+    else:
+        msg = f"### No change for `{cat}`\n{info.get('reason', '')}"
+    train_u, tune_u, reset_u = _study_buttons(cat)
+    return (
+        f"{msg}\n\n---\n\n{_collect_status(cat)}",
+        train_u,
+        tune_u,
+        reset_u,
+    )
+
+
 def build_app() -> gr.Blocks:
     cats = available_categories()
     cat_choices = [AUTO, *cats]
@@ -320,17 +576,15 @@ def build_app() -> gr.Blocks:
         gr.Markdown(
             f"""
 # SAF Defect Inspection — Metal / Electronics
-PROXY demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
+Proxy demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
 
-**How to use (fast)**
-1. Leave category on **`auto`** (or let the app manage it).
-2. Pick a gallery image / upload → category resets to `auto`, old results clear.
-3. **Run inspection** → dropdown updates to the detected part.
-4. **Deep analysis (Grok)** once → wait for the ⏳ banner (20–45 s).
+1. Leave category on **`auto`**, pick or upload an image, **Run inspection**.
+2. Optional: **Deep analysis (Grok)** once (external API, ~20–45 s).
+3. Bottom panel: confirm good/defect photos, train new parts, update the decision threshold.
 
 **Banks ({len(cats)}):** {cat_md}
 
-> Grok is an **external** API (preview only). Detection / RAG stay local.
+> Grok is external (preview only). Detection and manuals stay local.
 """
         )
 
@@ -355,6 +609,9 @@ PROXY demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
                 grok_hint = gr.Markdown("_Load an image, then Run inspection._")
             with gr.Column(scale=1):
                 overlay = gr.Image(label="Heatmap overlay")
+                gr.Markdown(
+                    "_Cool / untinted ≈ normal. Green ≈ decision threshold. Red ≈ clearly above._"
+                )
                 status = gr.Markdown(
                     "### Ready\nLoad a part image. Category starts on **`auto`**."
                 )
@@ -366,7 +623,43 @@ PROXY demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
         grok_out = gr.Markdown(_CLEAR_GROK)
         audit = gr.Markdown()
 
-        # category + results + buttons
+        with gr.Accordion("Study data — collect, train, update decision", open=True):
+            gr.Markdown(
+                f"""
+Confirm photos yourself. **Good** builds the bank; **defect** tunes the pass/fail line
+(defects never enter the bank). New part: type a name → ≥**{COLLECTED_MIN_TRAIN_IMAGES}**
+good → **Train** → confirm defects → **Update decision threshold**.
+"""
+            )
+            with gr.Row():
+                collect_cat = gr.Textbox(
+                    label="Part category (existing or new name)",
+                    placeholder="e.g. hydraulic_fitting",
+                    scale=2,
+                )
+                add_good_btn = gr.Button("Confirm defect-free", variant="primary")
+                add_defect_btn = gr.Button("Confirm defective")
+            with gr.Row():
+                part_desc = gr.Textbox(
+                    label="What is this part?",
+                    placeholder="e.g. hydraulic quick-release fitting",
+                    scale=2,
+                )
+                part_family = gr.Dropdown(
+                    list(MANUAL_FAMILIES),
+                    value="general",
+                    label="Manual family",
+                )
+            with gr.Row():
+                retrain_btn = gr.Button(
+                    "Train / retrain", variant="primary", interactive=False
+                )
+                tune_btn = gr.Button(
+                    "Update decision threshold", variant="primary", interactive=False
+                )
+                reset_thr_btn = gr.Button("Reset threshold", interactive=False)
+            collect_status = gr.Markdown("_Type a category name to see status._")
+
         after_image = [
             category,
             overlay,
@@ -393,6 +686,72 @@ PROXY demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
             inputs=[image, category],
             outputs=after_image,
             show_progress="full",
+        ).then(
+            lambda routed: (
+                (routed, *_sync_category(routed))
+                if routed and routed != AUTO
+                else (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            ),
+            inputs=[category],
+            outputs=[
+                collect_cat,
+                collect_status,
+                part_desc,
+                part_family,
+                retrain_btn,
+                tune_btn,
+                reset_thr_btn,
+            ],
+        )
+
+        collect_cat.change(
+            _sync_category,
+            inputs=[collect_cat],
+            outputs=[
+                collect_status,
+                part_desc,
+                part_family,
+                retrain_btn,
+                tune_btn,
+                reset_thr_btn,
+            ],
+        )
+        add_good_btn.click(
+            add_good,
+            inputs=[image, collect_cat, state, part_desc, part_family],
+            outputs=[collect_status, retrain_btn, tune_btn, reset_thr_btn],
+        )
+        add_defect_btn.click(
+            add_defect,
+            inputs=[image, collect_cat, state, part_desc, part_family],
+            outputs=[collect_status, retrain_btn, tune_btn, reset_thr_btn],
+        )
+        retrain_btn.click(
+            retrain_category,
+            inputs=[collect_cat],
+            outputs=[collect_status, retrain_btn, category, tune_btn, reset_thr_btn],
+            concurrency_limit=1,
+            show_progress="full",
+        )
+        tune_btn.click(
+            update_threshold,
+            inputs=[collect_cat],
+            outputs=[collect_status, tune_btn, retrain_btn, reset_thr_btn],
+            concurrency_limit=1,
+            show_progress="full",
+        )
+        reset_thr_btn.click(
+            reset_threshold,
+            inputs=[collect_cat],
+            outputs=[collect_status, retrain_btn, tune_btn, reset_thr_btn],
         )
         grok_btn.click(
             run_deep_analysis,
@@ -405,13 +764,7 @@ PROXY demo (MVTec + VisA PCB + MPDD). Not SAF imagery.
         gr.Markdown(
             f"""
 ---
-| Layer | This build | Full feasibility |
-|-------|------------|------------------|
-| Backbone | DINOv2-base PatchCore | DINOv2-L / EfficientAD |
-| Categories | {len(cats)} metal/electronics | SAF taxonomy |
-| Diagnosis | Grok on-demand (external) | On-prem VLM |
-
-`{MODEL_PROVENANCE['backbone']}` · `{MODEL_PROVENANCE['router']}`
+`{MODEL_PROVENANCE['backbone']}` · `{MODEL_PROVENANCE['router']}` · pipeline `{PIPELINE_VERSION}`
 """
         )
     return demo

@@ -41,6 +41,18 @@ MPDD_CATEGORIES = [
 ]
 CATEGORIES = MVTEC_CATEGORIES + VISA_CATEGORIES + MPDD_CATEGORIES
 
+# Operator-collected images (separate from public proxies; MVTec-style layout).
+COLLECTED_DIR = DATA_DIR / "collected"
+COLLECTED_MANIFEST = COLLECTED_DIR / "manifest.jsonl"
+COLLECTED_MIN_TRAIN_IMAGES = 20
+COLLECTED_MIN_EVAL_IMAGES = 30
+COLLECTED_TEST_FRACTION = 0.2
+
+# Live threshold tuning uses operator-collected labels only.
+THRESHOLD_TUNE_MIN_DEFECTS = 5
+THRESHOLD_TUNE_MIN_NORMALS = 5
+THRESHOLD_TUNE_MAX_FP = 0.25
+
 CATEGORY_SOURCE = {
     **{c: "mvtec" for c in MVTEC_CATEGORIES},
     **{c: "visa" for c in VISA_CATEGORIES},
@@ -57,13 +69,17 @@ NEIGHBOURHOOD = 3
 # PatchCore memory bank
 CORESSET_RATIO = 0.1
 NUM_NEIGHBORS = 9
-SCORE_THRESHOLD_PERCENTILE = 97.0
 
-# Auto part-category routing (CLS prototype similarity).
+# Threshold = percentile of held-out normals (not memory-bank images).
+SCORE_THRESHOLD_PERCENTILE = 90.0
+CALIBRATION_MAX_IMAGES = 40
+CALIBRATION_MIN_IMAGES = 8
+CALIBRATION_HOLDOUT_FRACTION = 0.2
+
 PROTOTYPE_MIN_SIMILARITY = 0.38
 ROUTE_MIN_MARGIN = 0.0
 
-# ----------------------------------------------------------------------- RAG
+MANUAL_FAMILIES = ("fastener", "electrical", "electronics", "metal", "general")
 EMBEDDING_MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 RAG_TOP_K = 4
 RAG_CHUNK_SIZE = 500

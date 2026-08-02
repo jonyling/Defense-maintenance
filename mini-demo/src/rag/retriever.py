@@ -59,7 +59,18 @@ def _doc_family(doc_id: str) -> str:
 
 
 def category_family(category: str) -> str:
-    return CATEGORY_FAMILY.get(category, "general")
+    """
+    Manual family for a part, so retrieval prefers the right procedure.
+
+    Public proxy categories are mapped above. Operator-added categories carry their
+    family in their own part profile, which is how a new part gets pointed at the
+    right manual without a code change.
+    """
+    from src.pipeline.collect import stored_part_profile  # local: avoids import cycle
+
+    # An operator's saved choice overrides the built-in mapping, for any category.
+    saved = stored_part_profile(category).get("family")
+    return saved or CATEGORY_FAMILY.get(category, "general")
 
 
 @dataclass

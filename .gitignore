@@ -33,6 +33,10 @@ mini-demo/data/visa_raw/
 mini-demo/data/mpdd/
 mini-demo/data/mpdd_raw/
 mini-demo/data/archives/
+# Operator-collected inspection imagery + its provenance manifest.
+# Real study data may be classified — it must never reach a remote.
+mini-demo/data/collected/
+mini-demo/data/oos/
 mini-demo/data/*.pdf
 mini-demo/models/checkpoints/
 mini-demo/models/checkpoints_archive/
@@ -40,6 +44,7 @@ mini-demo/models/rag_index/
 mini-demo/models/hf_cache/
 mini-demo/examples/gallery/
 mini-demo/outputs/
+mini-demo/logs/
 mini-demo/.cache/
 *.log
 *.pt

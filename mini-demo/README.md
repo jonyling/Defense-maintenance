@@ -1,64 +1,38 @@
 # SAF Defect Inspection — Metal / Electronics Proxy Stack
 
-Local halfway preview of an AI-enabled **mechanical / electronics** defect inspection
-system for discussion with CS Wong and partner.
+Local preview of mechanical / electronics defect inspection for CS discussions.
 
-**Status:** PROXY demo on a focused manufacturing subset:
-- **MVTec AD:** `screw`, `metal_nut`, `cable`, `transistor`
-- **VisA:** `pcb1`–`pcb4` (pcb4 includes burnt / melt-style defects)
-- **MPDD:** painted metal parts (`bracket_*`, `connector`, `metal_plate`, `tubes`)
+**Data:** MVTec (`screw`, `metal_nut`, `cable`, `transistor`) · VisA PCB · MPDD metal parts.  
+**Not** SAF imagery or a production system.
 
-Texture / consumable MVTec categories (carpet, hazelnut, …) are **not** used.
-**Not** SAF imagery, manuals, or a production system.
+## What it does
 
-## What it demonstrates
-
-1. **Auto-route** — CLS-prototype match across metal / electronics banks; **Out of Scope** if none fit
-2. **Detect** — DINOv2-base mid-layer features + PatchCore → anomaly score + heatmap
-3. **Analyse (local)** — structured screening + offline maintenance RAG
-4. **Deep diagnosis (on demand)** — Grok vision LLM, grounded on detector + manuals
-5. **Audit** — model versions, part-match scores, thresholds, retrieved doc IDs, security banner
-
-## Mapping to the full SAF proposal
-
-| This build | Full feasibility stack ([context](../SAF_Defect_Inspection_Project_Context.md)) |
-|------------|----------------------------------------------------------------------------------|
-| DINOv2-base + PatchCore (mid layers) | DINOv2-L / SigLIP, PatchCore / EfficientAD |
-| CLS-prototype routing + OOS | Calibrated open-set recognition |
-| Heatmap + crop | Grounding DINO + SAM 2 |
-| Local template + Grok (external preview) | On-prem VLM (e.g. Nemotron Nano VL) |
-| Mock manuals + MiniLM | Multimodal RAG over real publications |
-| MVTec / VisA / MPDD metal-electronics proxies | Contingent real-data pilot under SAF constraints |
+1. Auto-route to a part bank (or Out of Scope)
+2. PatchCore anomaly score + heatmap
+3. Local screening + offline maintenance RAG
+4. Optional Grok deep diagnosis (external API)
+5. Study panel: confirm photos → train new parts → update the live decision threshold
 
 ## Setup
 
 ```bash
-conda activate saf-demo
 cd Defense-maintenance/mini-demo
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+# GPU torch (if needed):
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+cp .env.example .env      # set XAI_API_KEY for Grok
 ```
 
-### Grok API key
+## Prep (once)
 
 ```bash
-cp .env.example .env
-# edit .env → set XAI_API_KEY=...
-chmod 600 .env
-```
-
-> **Security:** deep analysis calls `api.x.ai`. Detection / RAG stay local. SAF production must be air-gapped.
-
-## One-time data & model prep
-
-```bash
-# Metal / electronics proxy stack only
 python scripts/download_data.py
-
 python scripts/train_patchcore.py --max-train 60
 python scripts/build_rag_index.py
 python scripts/prepare_gallery.py
-python scripts/eval_baseline.py
+python scripts/eval_baseline.py   # optional → reports/metrics.md
 ```
 
 ## Launch
@@ -68,48 +42,43 @@ python scripts/eval_baseline.py
 # http://127.0.0.1:7860
 ```
 
-**Demo flow**
-1. Pick a gallery image (or upload) — category resets to **`auto`**, prior results clear
-2. **Run inspection** — dropdown updates to the detected part; review heatmap + manuals
-3. **Deep analysis (Grok)** once — wait for the ⏳ banner (20–45 s)
-4. Change image for the next part (auto reset) or upload a desk object → **Out of Scope**
+**Study flow (in the UI)**  
+1. Run inspection on a photo  
+2. Confirm **defect-free** or **defective** (type a new category name if needed)  
+3. **Train / retrain** once you have enough defect-free images (≥20)  
+4. **Update decision threshold** once you have enough collected defects  
+5. Optional: **Reset threshold** back to the percentile default  
 
-## CLI
+Collected images live under `data/collected/` (gitignored) with `manifest.jsonl`.  
+Live threshold updates use **operator-collected labels only**, not public proxy test sets.
+
+## CLI (optional)
 
 ```bash
-python scripts/run_one.py path/to/image.png --no-vlm --overlay-out /tmp/overlay.png
-python scripts/run_one.py path/to/image.png --category pcb4 --deep --no-vlm
+python scripts/run_one.py path/to/image.png --no-vlm
+python scripts/eval_baseline.py
 ```
 
 ## Metrics
 
-See [`reports/metrics.md`](reports/metrics.md). Domain gap still applies — these numbers do **not** equal SAF operational performance.
-
-## CS meeting script
-
-Use [deck/CS_Preview_Outline.md](deck/CS_Preview_Outline.md). Emphasise **fasteners + wiring + PCB + metal parts**; do not demo carpet/hazelnut.
+See [`reports/metrics.md`](reports/metrics.md). Proxy numbers ≠ SAF performance.
 
 ## Layout
 
 ```
 mini-demo/
-  manuals/           # PROXY maintenance docs (fastener / cable / PCB / metal)
-  src/pipeline/      # features, detector, describe, pipeline
-  src/analysis/      # Grok client
-  src/rag/           # part-family-aware retrieval
-  src/app/           # Gradio UI
-  scripts/           # download, train, eval, gallery
-  reports/           # metrics
-  deck/              # CS outline
-  .env               # XAI_API_KEY (gitignored)
+  manuals/        mock maintenance docs
+  src/pipeline/   detect, describe, collect, threshold
+  src/analysis/   Grok client
+  src/rag/        retrieval
+  src/app/        Gradio UI
+  scripts/        download, train, eval
+  reports/        metrics
+  deck/           CS outline
 ```
 
-## Explicit non-goals
+## Non-goals
 
 - No real SAF data
-- No claim that manufacturing AUROC equals vehicle maintenance performance
+- No claim that manufacturing AUROC equals field maintenance performance
 - No production dependence on an external LLM
-
-## License / data notice
-
-MVTec AD, VisA, and MPDD are subject to their own research licenses. Mock manuals are synthetic demonstration text.

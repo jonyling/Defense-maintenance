@@ -16,7 +16,7 @@ Proxy demonstration and proposal context for an AI-enabled **mechanical / electr
 
 ```bash
 cd mini-demo
-conda activate saf-demo   # see mini-demo/environment.yml
+python3 -m venv .venv && source .venv/bin/activate   # or: conda activate saf-demo
 pip install -r requirements.txt
 
 # Optional: deep diagnosis via xAI Grok
@@ -36,6 +36,8 @@ Full instructions, proxy datasets (MVTec / VisA PCB / MPDD), and CS meeting note
 ## Security notes
 
 - Put API keys only in `mini-demo/.env` (gitignored). Never commit secrets.
+- Operator-collected images land in `mini-demo/data/collected/` (gitignored) with a
+  provenance manifest. Treat them as sensitive until the customer says otherwise.
 - Grok deep analysis calls an **external** API — preview only. Detection and RAG are local.
 - SAF production path is intended to be fully offline / air-gapped.
 

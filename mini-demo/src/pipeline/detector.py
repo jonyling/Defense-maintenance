@@ -16,6 +16,8 @@ from sklearn.random_projection import SparseRandomProjection
 from tqdm import tqdm
 
 from src.config import (
+    CALIBRATION_HOLDOUT_FRACTION,
+    CALIBRATION_MIN_IMAGES,
     CHECKPOINTS_DIR,
     CORESSET_RATIO,
     DEVICE,
@@ -33,10 +35,12 @@ class DetectionResult:
     anomaly_score: float
     is_anomaly: bool
     threshold: float
-    heatmap: np.ndarray  # HxW float in [0, 1], original image size
+    # HxW float in [0, 1] at original image size. Absolute scale: 0.5 is exactly
+    # the decision threshold, so colour is comparable across images.
+    heatmap: np.ndarray
     overlay: np.ndarray  # HxW RGB uint8
-    mask: np.ndarray  # HxW bool
-    crop: Optional[Image.Image]
+    mask: np.ndarray  # HxW bool — all False when the verdict is NORMAL
+    crop: Optional[Image.Image]  # None when the verdict is NORMAL
     latency_ms: float
 
 
@@ -80,26 +84,95 @@ class PatchCoreDetector:
         self._bank_t: Optional[torch.Tensor] = None
         self.prototype: Optional[np.ndarray] = None
         self.threshold: float = 0.5
+        # Median calibration score. Sets the heatmap colour span together with the
+        # threshold; None means a legacy checkpoint without calibration stats.
+        self.calib_median: Optional[float] = None
+        self.calib_spread: Optional[float] = None
+        # Held-out normal scores kept so the operating point can be re-swept
+        # without re-running the backbone.
+        self.calib_scores: Optional[np.ndarray] = None
+        self.calibration: dict = {}
         self.grid: tuple[int, int] = (IMAGE_SIZE // 14, IMAGE_SIZE // 14)
         self.backbone_id = DINO_MODEL_ID
 
     # ------------------------------------------------------------------ fit
-    def fit(self, normal_images: list[Image.Image], show_progress: bool = True) -> None:
+    def fit(
+        self,
+        normal_images: list[Image.Image],
+        calibration_images: Optional[list[Image.Image]] = None,
+        show_progress: bool = True,
+    ) -> None:
+        """
+        Build the memory bank, then fit the threshold on normals held out of it.
+
+        Scoring the bank images against their own patches puts every score near
+        zero and collapses the spread, so a percentile of those scores lands far
+        below where unseen defect-free parts actually sit — the threshold ends up
+        far too low and clean parts get flagged. Calibration images must therefore
+        never be in the bank.
+        """
+        bank_images = list(normal_images)
+        calib_images = list(calibration_images or [])
+
+        if len(calib_images) >= CALIBRATION_MIN_IMAGES:
+            source = "disjoint-train-split"
+        elif len(bank_images) > CALIBRATION_MIN_IMAGES + 1:
+            # Too few spare normals for this category: give up some bank size
+            # rather than fall back to in-sample calibration.
+            n_hold = max(
+                CALIBRATION_MIN_IMAGES,
+                int(len(bank_images) * CALIBRATION_HOLDOUT_FRACTION),
+            )
+            n_hold = min(n_hold, len(bank_images) - 1)
+            calib_images = bank_images[-n_hold:] + calib_images
+            bank_images = bank_images[:-n_hold]
+            source = "holdout-from-bank"
+        else:
+            source = "in-sample (UNCALIBRATED — too few normal images)"
+
+        iterator = (
+            tqdm(bank_images, desc=f"fit/{self.category}") if show_progress else bank_images
+        )
         feats_list = []
         cls_list = []
-        iterator = (
-            tqdm(normal_images, desc=f"fit/{self.category}") if show_progress else normal_images
-        )
         for img in iterator:
             feats, self.grid, cls = self.extractor.extract_full(img)
             feats_list.append(feats)
             cls_list.append(cls)
         self.memory_bank = _greedy_coreset(np.concatenate(feats_list, axis=0), CORESSET_RATIO)
         self._bank_t = None
+
+        if calib_images:
+            calib_scores = []
+            for img in calib_images:
+                feats, self.grid, cls = self.extractor.extract_full(img)
+                cls_list.append(cls)
+                calib_scores.append(self.score_features(feats)[0])
+            scores = np.asarray(calib_scores, dtype=np.float64)
+        else:
+            scores = np.asarray([self.score_features(f)[0] for f in feats_list])
+
+        # The prototype only drives part routing, so every normal image can feed it.
         proto = np.mean(np.stack(cls_list), axis=0)
         self.prototype = proto / (np.linalg.norm(proto) + 1e-8)
-        scores = [self.score_features(f)[0] for f in feats_list]
+
         self.threshold = float(np.percentile(scores, SCORE_THRESHOLD_PERCENTILE))
+        self.calib_median = float(np.median(scores))
+        # Colour contrast is pinned to the spread of normal scores, not to the
+        # operating threshold, so tuning the threshold later cannot wash the
+        # heatmap out or saturate it.
+        self.calib_spread = float(
+            max(np.percentile(scores, 90) - np.median(scores), 1e-3)
+        )
+        self.calib_scores = scores
+        self.calibration = {
+            "source": source,
+            "percentile": SCORE_THRESHOLD_PERCENTILE,
+            "n_bank_images": len(bank_images),
+            "n_calibration_images": len(calib_images),
+            "calib_median": self.calib_median,
+            "calib_max": float(scores.max()),
+        }
 
     def prototype_similarity(self, global_embedding: np.ndarray) -> float:
         if self.prototype is None:
@@ -154,33 +227,64 @@ class PatchCoreDetector:
         t0 = t0 if t0 is not None else time.perf_counter()
         orig_w, orig_h = image.size
         score, heat = self.score_features(feats)
-        heat_norm = (heat - heat.min()) / (heat.max() - heat.min() + 1e-8)
+        is_anomaly = score >= self.threshold
         heat_up = np.clip(
-            cv2.resize(heat_norm.astype(np.float32), (orig_w, orig_h), interpolation=cv2.INTER_CUBIC),
+            cv2.resize(
+                self._scale_heat(heat).astype(np.float32),
+                (orig_w, orig_h),
+                interpolation=cv2.INTER_CUBIC,
+            ),
             0,
             1,
         )
-        mask = heat_up >= max(0.55, float(np.percentile(heat_up, 85)))
+        # A normal verdict has no region of interest. Reporting one anyway produced
+        # a crop of arbitrary background and shipped it to the deep-analysis step.
+        if is_anomaly:
+            mask = heat_up >= 0.5  # 0.5 == the decision threshold
+            if not mask.any():  # resampling can shave the peak
+                mask = heat_up >= float(np.percentile(heat_up, 98))
+        else:
+            mask = np.zeros(heat_up.shape, dtype=bool)
         return DetectionResult(
             category=self.category,
             anomaly_score=score,
-            is_anomaly=score >= self.threshold,
+            is_anomaly=is_anomaly,
             threshold=self.threshold,
             heatmap=heat_up,
             overlay=self._make_overlay(image, heat_up),
             mask=mask,
-            crop=self._crop_anomaly(image, mask),
+            crop=self._crop_anomaly(image, mask) if is_anomaly else None,
             latency_ms=(time.perf_counter() - t0) * 1000,
         )
 
+    def _scale_heat(self, heat: np.ndarray) -> np.ndarray:
+        """
+        Map raw patch distances onto [0, 1] with the threshold pinned at 0.5.
+
+        The previous per-image min-max stretch forced every map to span the full
+        range, so a defect-free part always rendered one saturated red hotspot.
+        Anchoring on the threshold instead makes colour absolute: below 0.5 is
+        inside normal spread, above 0.5 is over the decision boundary. The span is
+        one calibration spread either side, which keeps contrast usable given how
+        narrow the score range is.
+        """
+        if self.calib_median is None:  # legacy checkpoint, no calibration stats
+            lo, hi = float(heat.min()), float(heat.max())
+            return (heat - lo) / (hi - lo + 1e-8)
+        span = self.calib_spread or max(self.threshold - self.calib_median, 1e-6)
+        return np.clip(0.5 + 0.5 * (heat - self.threshold) / span, 0.0, 1.0)
+
     @staticmethod
     def _make_overlay(image: Image.Image, heatmap: np.ndarray) -> np.ndarray:
-        rgb = np.array(image.convert("RGB"))
+        rgb = np.array(image.convert("RGB")).astype(np.float32)
         colored = cv2.cvtColor(
             cv2.applyColorMap((heatmap * 255).astype(np.uint8), cv2.COLORMAP_JET),
             cv2.COLOR_BGR2RGB,
-        )
-        return (0.55 * rgb + 0.45 * colored).astype(np.uint8)
+        ).astype(np.float32)
+        # Opacity tracks heat, so cool regions stay legible instead of being washed
+        # in flat blue and a clean part reads as clean.
+        alpha = (0.70 * heatmap).astype(np.float32)[..., None]
+        return (rgb * (1.0 - alpha) + colored * alpha).astype(np.uint8)
 
     @staticmethod
     def _crop_anomaly(image: Image.Image, mask: np.ndarray) -> Optional[Image.Image]:
@@ -196,6 +300,23 @@ class PatchCoreDetector:
             return None
         return image.crop((x0, y0, x1 + 1, y1 + 1))
 
+    def set_threshold(self, value: float, provenance: dict) -> None:
+        """
+        Replace the operating threshold, recording where the new one came from.
+
+        Used when confirmed defects let the threshold be chosen by maximising F1
+        instead of by a percentile of normals. The calibration statistics are kept
+        so the heatmap scale and the percentile fallback survive re-tuning.
+        """
+        previous = self.threshold
+        self.threshold = float(value)
+        self.calibration = {
+            **self.calibration,
+            # Remembered once, so re-tuning never loses the original fallback.
+            "percentile_threshold": self.calibration.get("percentile_threshold", previous),
+            **provenance,
+        }
+
     # ------------------------------------------------------------ persistence
     def save(self, path: Optional[Path] = None) -> Path:
         path = path or (CHECKPOINTS_DIR / self.category)
@@ -204,11 +325,16 @@ class PatchCoreDetector:
         np.save(path / "memory_bank.npy", self.memory_bank)
         if self.prototype is not None:
             np.save(path / "prototype.npy", self.prototype)
+        if self.calib_scores is not None:
+            np.save(path / "calib_scores.npy", self.calib_scores)
         (path / "meta.json").write_text(
             json.dumps(
                 {
                     "category": self.category,
                     "threshold": self.threshold,
+                    "calib_median": self.calib_median,
+                    "calib_spread": self.calib_spread,
+                    "calibration": self.calibration,
                     "grid": list(self.grid),
                     "backbone": self.backbone_id,
                     "coreset_ratio": CORESSET_RATIO,
@@ -226,8 +352,15 @@ class PatchCoreDetector:
         self._bank_t = None
         proto_path = path / "prototype.npy"
         self.prototype = np.load(proto_path) if proto_path.exists() else None
+        calib_path = path / "calib_scores.npy"
+        self.calib_scores = np.load(calib_path) if calib_path.exists() else None
         meta = json.loads((path / "meta.json").read_text())
         self.threshold = float(meta["threshold"])
+        calib_median = meta.get("calib_median")
+        self.calib_median = None if calib_median is None else float(calib_median)
+        calib_spread = meta.get("calib_spread")
+        self.calib_spread = None if calib_spread is None else float(calib_spread)
+        self.calibration = meta.get("calibration", {})
         self.grid = tuple(meta["grid"])
         self.backbone_id = meta.get("backbone", DINO_MODEL_ID)
         self.category = meta.get("category", self.category)
